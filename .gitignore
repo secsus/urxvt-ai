@@ -1,0 +1,37 @@
+# User configuration, credentials and local environment
+config.json
+config.local*.json
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secrets
+.netrc
+.config/
+.local/
+.urxvt/
+.Xauthority
+.server-auth
+
+# Recordings, installer backups and local tests
+*.log
+*.jsonl
+session.json
+sessions/
+.cache/
+__pycache__/
+*.py[cod]
+*.bak
+*.orig
+*.tmp
+*.swp
+*.swo
+*~
+
+# Desktop and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

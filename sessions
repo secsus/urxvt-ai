@@ -1,0 +1,127 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use utf8;
+use Encode qw(decode);
+use JSON::PP qw(decode_json);
+use POSIX qw(strftime);
+use Time::Local qw(timegm);
+
+binmode STDOUT, ':encoding(UTF-8)';
+binmode STDERR, ':encoding(UTF-8)';
+my $usage = "  ./sessions\n  ./sessions [--commands | --ai] <имя или ID>\n";
+my ($filter, $query) = ('', undef);
+for (@ARGV) {
+    if (/^--(commands|ai)$/ && !$filter) { $filter = $1 }
+    elsif (/^(?:-h|--help)$/) { print $usage; exit }
+    elsif (/^--/ || defined $query) { die $usage }
+    else { $query = decode('UTF-8', $_) }
+}
+die $usage if $filter && !defined $query;
+
+# Treat the journal as untrusted text, including host names and session labels.
+sub safe {
+    my ($s, $multiline) = @_;
+    return '' if !defined $s || ref $s;
+    $s =~ s/(?:\e\]|\x{9d})[^\a\e\x{9c}\r\n]*(?:\a|\e\\|\x{9c})//g;
+    $s =~ s/(?:\e\[|\x{9b})[0-?]*[ -\/]*[@-~]//g;
+    $s =~ s/\r\n?/\n/g;
+    $s =~ s/\t/    /g;
+    $s =~ s/(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]//g;
+    $s =~ tr/\n/ / unless $multiline;
+    return $s;
+}
+
+sub dirs {
+    my ($base) = @_;
+    opendir my $dh, $base or return ();
+    return map { "$base/$_" } grep { !/^\./ && !-l "$base/$_" && -d _ } readdir $dh;
+}
+
+# Compare UTC timestamps without rounding the fractional part. Keep the original
+# string for older records that did not include a UTC offset.
+sub start_key {
+    my ($stamp) = @_;
+    my ($year, $month, $day, $hour, $minute, $second, $fraction, $sign, $zh, $zm) =
+        $stamp =~ m{
+            \A(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)
+            (?:\.(\d+))?(?:Z|([+-])(\d\d):?(\d\d))\z
+        }ax;
+    return $stamp unless defined $year;
+    my $epoch = eval { timegm($second, $minute, $hour, $day, $month - 1, $year) };
+    return $stamp unless defined $epoch;
+    $epoch -= ($sign eq '-' ? -1 : 1) * ($zh * 3600 + $zm * 60) if defined $sign;
+    return strftime('%Y-%m-%dT%H:%M:%S', gmtime $epoch) . '.' .
+        substr(($fraction // '') . '000000', 0, 6);
+}
+
+my $base = "$ENV{HOME}/.local/state/urxvt-ai/sessions";
+my @sessions;
+for my $dir (map { dirs($_) } dirs($base)) {
+    my $file = "$dir/session.json";
+    next if -l $file || !-f _;
+    open my $fh, '<:raw', $file or next;
+    local $/;
+    my $m = eval { decode_json(<$fh>) };
+    next unless ref $m eq 'HASH' && ref $m->{settings} eq 'HASH';
+    next if grep { !defined $m->{$_} || ref $m->{$_} } qw(started_at name id);
+    my $s = $m->{settings};
+    my $mode = $s->{ai} ? ($s->{terminal} ? 'all' : 'ai') : ($s->{terminal} ? 'terminal' : 'off');
+    (my $date = substr($m->{started_at} // '', 0, 19)) =~ tr/T/ /;
+    my $title = sprintf "%s  %-8s  %s  |  %s", $date, $mode, $m->{name}, $m->{id};
+    push @sessions, { %$m, start_key => start_key($m->{started_at}),
+        title => safe($title), file => "$dir/events.jsonl" };
+}
+@sessions = sort { $b->{start_key} cmp $a->{start_key} } @sessions;
+unless (defined $query) {
+    print "Нет записанных сессий.\n" unless @sessions;
+    print "$_->{title}\n" for @sessions;
+    exit;
+}
+my ($match) = grep { $_->{id} eq $query } @sessions;
+($match) = grep { $_->{name} eq $query } @sessions unless $match;
+die "Сессия не найдена.\n" unless $match;
+die "Журнал недоступен.\n" if -l $match->{file} || !-f _;
+open my $fh, '<:raw', $match->{file} or die "Не удалось открыть журнал.\n";
+print "$match->{title}\n";
+
+# Stream complete events, including active sessions with an incomplete final line.
+my $partial = 0;
+while (<$fh>) {
+    my $e = eval { decode_json($_) };
+    next unless ref $e eq 'HASH';
+    my $type = $e->{type} // '';
+    next if $filter eq 'ai' && $type !~ /^ai\./;
+    next if $filter eq 'commands' && $type !~ /^terminal\.(?:command|exit|ssh\.)/;
+    if ($type eq 'terminal.output') {
+        my $text = safe($e->{text}, 1);
+        next unless length $text;
+        print $text;
+        $partial = $text !~ /\n\z/;
+        next;
+    }
+    my $host = $e->{host} // '?';
+    my $id = $e->{command_id} // '?';
+    my $chat = $e->{chat} // 'main';
+    my $exit = $e->{exit} // 'unknown';
+    my $msg;
+    if ($type eq 'terminal.command') { $msg = "#$id $e->{actor} \$ $e->{command}" }
+    elsif ($type eq 'terminal.exit') { $msg = "#$id exit $exit" }
+    elsif ($type =~ /^terminal\.ssh\.(attempt|enter|leave|end)$/) {
+        $msg = "SSH $1 " . ($e->{target} // $e->{user} // '');
+        $msg .= " exit $e->{exit}" if defined $e->{exit};
+    }
+    elsif ($type eq 'ai.request') { $msg = "[$chat] human > $e->{prompt}" }
+    elsif ($type eq 'ai.response' || $type eq 'ai.error') {
+        $msg = "[$chat] AI > " . ($e->{error} // $e->{command} // '');
+    }
+    elsif ($type eq 'ai.cancel') { $msg = "[$chat] cancel" }
+    elsif ($type eq 'ai.decision') { $msg = "[$chat] $e->{actor} $e->{action}" }
+    elsif ($type eq 'ai.result') { $msg = "[$chat] AI exit $exit" }
+    else { next }
+    my $time = substr($e->{timestamp} // '', 11, 8);
+    print "\n" if $partial;
+    print safe("[$time $host] $msg"), "\n";
+    $partial = 0;
+}
+print "\n" if $partial;

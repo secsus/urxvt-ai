@@ -1,0 +1,48 @@
+{
+  "default_profile": "default",
+  "api": {
+    "provider": "anthropic",
+    "model": "claude-sonnet-4-6",
+    "models": ["claude-sonnet-4-6", "claude-haiku-4-5"],
+    "max_tokens": 4096
+  },
+  "profiles": {
+    "openai": {
+      "provider": "openai",
+      "protocol": "responses",
+      "model": "gpt-5-mini",
+      "effort": "medium",
+      "max_tokens": 4096
+    },
+    "vllm": {
+      "provider": "vllm",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "model": "local-model",
+      "temperature": 0.2
+    },
+    "lmstudio": {
+      "provider": "lmstudio",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "model": "local-model"
+    },
+    "ollama": {
+      "provider": "ollama",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "model": "qwen3:8b"
+    }
+  },
+  "logging": {
+    "ai": false,
+    "terminal": false
+  },
+  "ui": {
+    "keybind": "F12"
+  },
+  "behavior": {
+    "auto_execute": true,
+    "share_output": false,
+    "max_retries": 2,
+    "log_analysis_lines": 10,
+    "timeout_seconds": 60
+  }
+}

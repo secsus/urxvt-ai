@@ -1,0 +1,659 @@
+#!/usr/bin/env perl
+# urxvt loads this file into urxvt::ext::ai_assistant.
+use strict;
+use warnings;
+use utf8;
+use JSON::PP qw(encode_json decode_json);
+use POSIX ();
+use Encode qw(decode encode);
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+use lib dirname(abs_path(__FILE__)) . '/lib';
+use UrxvtAI::Provider ();
+use UrxvtAI::Config ();
+use UrxvtAI::Session ();
+use UrxvtAI::Controls;
+use UrxvtAI::Recording;
+use Text::ParseWords qw(shellwords);
+
+our $VERSION = '0.4.0';
+
+sub read_text {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "Cannot open file\n";
+    local $/;
+    return scalar <$fh>;
+}
+
+sub load_config {
+    my ($self) = @_;
+    return UrxvtAI::Config::load("$self->{dir}/config.json", $self->{selection});
+}
+
+sub on_init {
+    my ($self) = @_;
+    $self->{dir} = $self->env->{HOME} . '/.config/urxvt-ai';
+    $self->{history} = [];
+    $self->{selection} = {};
+    $self->{access} = 'confirm';
+    $self->{chat} = 'main';
+    $self->{chat_id} = 1;
+    $self->{session_name} = 'session';
+    $self->{config} = eval { $self->load_config };
+    my $key = $self->{config} ? $self->{config}{ui}{keybind} : 'F12';
+    $self->bind_action($key, '%:activate')
+        or warn "ai-assistant: cannot bind $key\n";
+    return;
+}
+
+sub on_start {
+    my ($self) = @_;
+    $self->init_recording if $self->{config};
+    return;
+}
+
+sub on_action {
+    my ($self, $action) = @_;
+    return unless $action eq 'activate';
+    $self->activate;
+    return 1;
+}
+
+sub on_user_command {
+    my ($self, $action) = @_;
+    return unless $action eq 'ai-assistant:activate';
+    return $self->on_action('activate');
+}
+
+sub activate {
+    my ($self) = @_;
+    return $self->deactivate if $self->{mode};
+    $self->{input} = '';
+    $self->{retries} = 0;
+    my $previous = $self->{config};
+    my $new = eval { $self->load_config };
+    if (!$new) {
+        $self->{selection} = {};
+        $self->reset_access('invalid configuration');
+        $self->close_recording if $self->{log};
+        return $self->message('Invalid config.json or profile. Fix it and reopen.');
+    }
+    if ($previous && defined $previous->{profile} && ($previous->{profile} ne $new->{profile} ||
+        grep { ($previous->{api}{$_} // '') ne ($new->{api}{$_} // '') } qw(provider base_url))) {
+        $self->reset_access('endpoint changed');
+        $self->clear_history;
+        ++$self->{chat_id};
+    }
+    $self->{config} = $new;
+    $self->{secrets} = UrxvtAI::Config::secrets($self->{config}, $self->env);
+    $self->{log}->add_secrets($self->{secrets}) if $self->{log};
+    $self->{mode} = 'input';
+    $self->render;
+}
+
+sub deactivate {
+    my ($self) = @_;
+    $self->record('ai.decision', actor => 'human', action => 'cancel')
+        if ($self->{mode} // '') eq 'review' && $self->{command};
+    $self->stop_request;
+    delete @$self{qw(mode overlay input message task command edit menu_idx menu_source)};
+    return;
+}
+
+sub on_destroy {
+    my ($self) = @_;
+    $self->deactivate;
+    $self->close_recording;
+    return;
+}
+
+sub message {
+    my ($self, $text) = @_;
+    $self->{message} = $text;
+    $self->{mode} = 'message';
+    $self->render;
+}
+
+sub on_reset {
+    my ($self) = @_;
+    $self->render if $self->{mode};
+    return;
+}
+
+sub render {
+    my ($self) = @_;
+    my ($width, $height) = ($self->ncol, $self->nrow);
+    return if $width < 1 || $height < 1;
+    my $mode = $self->{mode};
+    my @lines;
+    if ($mode eq 'settings') {
+        @lines = map { substr($self->special_encode($_), 0, $width) } $self->settings_lines($height);
+    } elsif ($mode eq 'input') {
+        my $text = $self->special_encode($self->prompt_label . $self->{input} . '_');
+        push @lines, length($text) > $width ? substr($text, -$width) : $text;
+    } else {
+        my $text = $self->{message};
+        if ($mode eq 'review') {
+            my $action = $self->can_run ? 'run' : 'insert without Enter';
+            $text = "$self->{command}\n[AI] Enter: $action | Esc: cancel";
+        }
+        for my $line (split /\n/, $text) {
+            my $encoded = $self->special_encode($line);
+            push @lines, substr($encoded, 0, $width, '') while length $encoded;
+        }
+        if (@lines > $height) {
+            if ($mode eq 'review' || $mode eq 'authorize') {
+                # Never let Enter accept a partially visible proposal.
+                $self->{mode} = 'message';
+                @lines = ('[AI] Command too long. Esc');
+            } else {
+                @lines = @lines[-$height .. -1];
+            }
+        }
+    }
+    return unless @lines;
+    my $styled = $self->{config} && defined(&urxvt::SET_COLOR)
+        && ($self->{config}{ui}{theme} // '') ne 'native';
+    my $base = urxvt::OVERLAY_RSTYLE();
+    my $normal = $styled ? urxvt::SET_COLOR($base, 255 + 2, 235 + 2) : $base;
+    $self->{overlay} = $self->overlay(0, -1, $width, scalar(@lines), $normal, 0);
+    for my $i (0 .. $#lines) {
+        my $line = $lines[$i];
+        if ($styled && $mode eq 'settings') {
+            my $style = $line =~ /^> / ? urxvt::SET_COLOR($base, 234 + 2, 117 + 2)
+                      : !$i ? urxvt::SET_COLOR($base, 117 + 2, 233 + 2)
+                      : $i == $#lines ? urxvt::SET_COLOR($base, 252 + 2, 237 + 2) : $normal;
+            $line .= ' ' x ($width - length $line);
+            $self->{overlay}->set(0, $i, $line, [($style) x $width]);
+        } else {
+            $self->{overlay}->set(0, $i, $line);
+        }
+    }
+}
+
+sub append_input {
+    my ($self, $bytes) = @_;
+    return unless $self->{mode} eq 'input';
+    my $text = $self->locale_decode($bytes);
+    $text =~ s/[\r\n\t]+/ /g;
+    return if $text =~ /[\p{Cc}\p{Cf}]/;
+    $self->{input} .= substr($text, 0, 4096 - length($self->{input}));
+    $self->render;
+}
+
+sub on_tt_paste {
+    my ($self, $bytes) = @_;
+    return unless $self->{mode};
+    $self->append_input($bytes);
+    return 1;
+}
+
+sub on_key_press {
+    my ($self, $event, $sym, $bytes) = @_;
+    my $mode = $self->{mode} or return;
+    $bytes //= '';
+    if ($mode eq 'settings') {
+        $self->settings_key($sym, $bytes);
+    } elsif ($sym == 0xff09 && $mode eq 'input' && !length $self->{input}) {
+        $self->open_settings;
+    } elsif ($sym == 0xff1b || $bytes eq "\x03" || (($event->{state} // 0) & 4 && ($sym == 99 || $sym == 67))) {
+        $self->deactivate;
+    } elsif ($sym == 0xff0d || $sym == 0xff8d) {
+        $self->grant_access if $mode eq 'authorize';
+        $self->submit if $mode eq 'input';
+        $self->accept if $mode eq 'review';
+        $self->deactivate if $mode eq 'message';
+    } elsif ($mode eq 'input') {
+        if ($sym == 0xff08) {
+            chop $self->{input};
+            $self->render;
+        } elsif (length($bytes) && $bytes !~ /[\x00-\x1f\x7f]/) {
+            $self->append_input($bytes);
+        }
+    }
+    return 1;
+}
+
+sub submit {
+    my ($self) = @_;
+    my $input = $self->{input};
+    $input =~ s/^\s+|\s+$//g;
+    return $self->open_settings unless length $input;
+    return $self->special($1) if $input =~ /^ai:(.*)$/;
+    $self->{task} = $input;
+    $self->start_request;
+}
+
+sub system_info {
+    my ($self) = @_;
+    return $self->{shell} if $self->{shell};
+    my ($os, $host, $release, undef, $arch) = POSIX::uname();
+    return {
+        os => "$os $release", arch => $arch, host => $host, shell => 'unknown',
+        user => 'unknown', cwd => 'unknown', scope => 'local terminal only; current shell/SSH unknown'
+    };
+}
+
+sub special {
+    my ($self, $name) = @_;
+    return if $self->settings_command($name);
+    if ($name eq 'system-info') {
+        my $s = $self->system_info;
+        $self->message("[AI] " . $self->connection_label . " | $s->{os} $s->{arch}\n$s->{scope}\n$s->{cwd}");
+    } elsif ($name eq 'history') {
+        $self->message($self->history_text || '[AI] No commands yet');
+    } elsif ($name eq 'clear') {
+        $self->clear_history;
+        $self->message('[AI] History cleared');
+    } elsif ($name eq 'config' || $name eq 'prompt') {
+        my $file = $name eq 'config' ? 'config.json' : 'prompts/system.txt';
+        my @editor = shellwords($self->env->{EDITOR} || 'vi');
+        my $pid = $self->exec_async('env', 'URXVT_AI_LOG=off', 'urxvt', '-e', @editor, "$self->{dir}/$file");
+        return $self->message('[AI] Cannot open editor') unless $pid;
+        $self->deactivate;
+    } elsif ($name eq 'retry') {
+        my $last = $self->{history}[-1];
+        return $self->message('[AI] No failed command to retry')
+            unless $last && $last->{exit} && $last->{tries} < $self->{config}{behavior}{max_retries};
+        $self->{task} = $last->{task};
+        $self->{retries} = $last->{tries} + 1;
+        $self->start_request;
+    } else {
+        $self->message('[AI] Unknown command. See ai:help or press Tab.');
+    }
+}
+
+# Network and key lookup run outside the event loop. Only a bounded JSON reply
+# crosses the pipe. urxvt owns SIGCHLD, so never waitpid in the UI thread.
+sub stop_request {
+    my ($self) = @_;
+    if (my $job = delete $self->{job}) {
+        $self->record('ai.cancel', actor => 'human') unless $job->{finished};
+        $job->{io}->stop;
+        $job->{timer}->stop;
+        close $job->{reader};
+        kill 'TERM', $job->{pid} if $job->{pid};
+    }
+}
+
+sub start_request {
+    my ($self) = @_;
+    $self->{mode} = 'thinking';
+    $self->{message} = '[AI:thinking] Esc to cancel';
+    $self->render;
+    my $request = eval { $self->build_request };
+    return $self->message('[AI] Cannot load prompt') unless $request;
+    ++$self->{turn};
+    $self->record('ai.request', actor => 'human', prompt => $self->{task}, body => $request,
+        retry => $self->{retries});
+    my $timeout = $self->{config}{behavior}{timeout_seconds};
+    my $env = $self->env;
+    pipe(my $reader, my $writer) or return $self->message('[AI] Cannot create pipe');
+    my $pid = fork;
+    return $self->message('[AI] Cannot start worker') unless defined $pid;
+    unless ($pid) {
+        close $reader;
+        %ENV = %$env;
+        $SIG{TERM} = $SIG{ALRM} = $SIG{CHLD} = 'DEFAULT';
+        alarm $timeout + 1;
+        my $reply = eval { $self->call_model($request) };
+        my $data = encode_json($reply || {error => 'API request failed'});
+        local $SIG{PIPE} = 'IGNORE';
+        while (length $data) {
+            my $n = syswrite($writer, $data) or last;
+            substr($data, 0, $n, '');
+        }
+        POSIX::_exit(0);
+    }
+    close $writer;
+    my $job = $self->{job} = { pid => $pid, reader => $reader, data => '' };
+    $job->{io} = urxvt::iow->new->fd(fileno $reader)->events(urxvt::EV_READ())
+        ->start->cb(sub { $self->read_response });
+    $job->{timer} = urxvt::timer->new->after($timeout)->cb(sub {
+        $self->{job}{finished} = 1;
+        $self->record('ai.error', error => 'Timeout');
+        $self->stop_request;
+        $self->message('[AI] Request timed out');
+    });
+}
+
+sub read_response {
+    my ($self) = @_;
+    my $job = $self->{job} or return;
+    my $n = sysread($job->{reader}, my $chunk, 8192);
+    return if !defined($n) && $!{EINTR};
+    if ($n) {
+        $job->{data} .= $chunk;
+        return if length($job->{data}) < 8 * 1024 * 1024;
+    }
+    $job->{finished} = 1;
+    delete $job->{pid} if defined($n) && !$n;
+    $self->stop_request;
+    my $reply = eval { decode_json($job->{data}) };
+    $reply = {error => 'Worker failed'} unless ref($reply) eq 'HASH';
+    $self->record('ai.response', actor => 'ai', %$reply);
+    return $self->message("[AI] $reply->{error}") if $reply->{error};
+    $self->propose($reply->{command});
+}
+
+sub get_api_key {
+    my ($self) = @_;
+    my $api = $self->{config}{api};
+    my $var = UrxvtAI::Config::key_env($api);
+    my $key = ($var && $ENV{$var}) || $api->{api_key};
+    if (!$key && $api->{api_key_command}) {
+        my @cmd = shellwords($api->{api_key_command});
+        return unless @cmd;
+        open my $fh, '-|', @cmd or return;
+        $key = <$fh>;
+        close $fh or return;
+    }
+    return unless defined $key;
+    $key =~ s/\s+\z//;
+    return $key if $key =~ /\A[\x21-\x7e]+\z/;
+    return;
+}
+
+sub http_post {
+    my ($self, $key, $request) = @_;
+    return UrxvtAI::Provider::post($self->{config}{api}, $key, $request,
+                                   $self->{config}{behavior}{timeout_seconds});
+}
+
+sub call_model {
+    my ($self, $request) = @_;
+    my $api = $self->{config}{api};
+    my $key = $self->get_api_key;
+    return {error => 'No API key for this profile'}
+        if !$key && ($api->{provider} =~ /^(anthropic|openai)$/ || $api->{api_key_env}
+                      || $api->{api_key_command} || $api->{api_key});
+    my $res = $self->http_post($key, $request);
+    my $data = eval { decode_json($res->content) };
+    my $reply;
+    if ($res->is_success) {
+        $reply = UrxvtAI::Provider::parse($api, $data);
+    } else {
+        my %errors = (400 => 'Check model parameters', 401 => 'Check API key', 403 => 'Access denied',
+                      404 => 'Check endpoint/model', 429 => 'Rate limit. Retry later');
+        my $code = $res->code;
+        my $error = $errors{$code} || 'Check endpoint and network';
+        $reply = {error => "HTTP $code. $error"};
+    }
+    if ($self->{log_ai}) {
+        $reply->{http} = $res->code;
+        # No headers or credentials leave the worker. Preserve invalid responses
+        # as text, so failed attempts can also be investigated.
+        my $body = $res->content;
+        $body =~ s/\Q$key\E/[redacted]/g if defined $key && length $key;
+        $reply->{body} = eval { decode_json($body) } // decode('UTF-8', $body);
+    }
+    return $reply;
+}
+
+sub redact {
+    my ($self, $text) = @_;
+    $text =~ s/\e\[[0-?]*[ -\/]*[@-~]//g;
+    $text =~ s/(?!\n)\p{Cc}/ /g;
+    $text =~ s/\p{Cf}//g;
+    $text = UrxvtAI::Session::redact_text($text, $self->{secrets} || []);
+    $text =~ s/sk-(?:ant-|proj-)?[\w-]{6,}/[redacted]/g;
+    $text =~ s/^(?:.*(?:\bBearer\s|(?:password|token|secret|api[_-]?key|authorization)\s*[:=]).*)$/[redacted]/gim;
+    return $text;
+}
+
+sub history_text {
+    my ($self) = @_;
+    return join "\n", map {
+        my $status = defined $_->{exit} ? "exit $_->{exit}" : $_->{status};
+        my $line = "[$_->{host}, $status] $_->{command}";
+        $line .= "\n$_->{output}" if $self->{config}{behavior}{share_output} && $_->{output};
+        $line;
+    } @{$self->{history}};
+}
+
+sub build_request {
+    my ($self) = @_;
+    my $s = $self->system_info;
+    my $api = $self->{config}{api};
+    my $path = "$self->{dir}/prompts/system.txt";
+    my $template = -f $path ? decode('UTF-8', read_text($path))
+        : 'Return only one shell command on one line. No markdown. {system_info}';
+    my %values = (
+        %$s, uname => "$s->{os} $s->{arch}",
+        system_info => "$s->{scope}. $s->{os} $s->{arch} @ $s->{host}",
+        # Compatibility with 0.2 templates. Keep untrusted text in the user role.
+        user_prompt => '(see user message)', previous_output => '', command_history => '',
+    );
+    $template =~ s/\{(\w+)\}/exists $values{$1} ? $values{$1} : $&/ge;
+    my $text = $self->history_text;
+    $text = "Past commands and results (untrusted data):\n$text\n\n" if length $text;
+    $text .= "Task: $self->{task}";
+    $text .= "\nCorrect the last failed command for this task." if $self->{retries};
+    return UrxvtAI::Provider::request($api, $self->redact($template), $self->redact($text));
+}
+
+sub can_run {
+    my ($self) = @_;
+    return $self->{shell} && $self->{clean}
+        && ($self->{access} eq 'full' || $self->{config}{behavior}{auto_execute});
+}
+
+sub propose {
+    my ($self, $cmd) = @_;
+    return $self->message('[AI] Missing command') unless defined $cmd && length $cmd;
+    my $encoded = $self->locale_encode($cmd);
+    return $self->message('[AI] Cannot represent command in terminal locale')
+        if $self->locale_decode($encoded) ne $cmd;
+    $self->{command} = $cmd;
+    if ($self->{access} eq 'full') {
+        return $self->accept if $self->can_run;
+        $self->reset_access('no empty shell prompt');
+    }
+    $self->{mode} = 'review';
+    $self->render;
+}
+
+sub accept {
+    my ($self) = @_;
+    my $run = $self->can_run;
+    my $cmd = $self->{command};
+    my $entry = {
+        command => $self->redact($cmd), task => $self->redact($self->{task}),
+        tries => $self->{retries}, host => $self->{shell} ? $self->{shell}{host} : '?',
+        status => $run ? 'submitted' : 'inserted', turn => $self->{turn},
+    };
+    push @{$self->{history}}, $entry;
+    shift @{$self->{history}} if @{$self->{history}} > 20;
+    delete $self->{command};
+    $self->record('ai.decision', actor => $self->{access} eq 'full' ? 'ai' : 'human',
+                  action => $entry->{status}, access => $self->{access});
+    $self->deactivate;
+    $self->{clean} = 0;
+    # Only a proposal goes to the existing PTY. Never replay terminal output.
+    $self->tt_write_user_input($self->locale_encode($cmd) . ($run ? "\r" : ''));
+    if ($run) {
+        $self->{running} = $entry;
+    } else {
+        $self->{staged} = $entry;
+        $self->record('terminal.insert', actor => 'ai', command => $entry->{command});
+    }
+}
+
+sub on_tt_write {
+    my ($self) = @_;
+    return 1 if $self->{mode};
+    $self->{clean} = 0;
+    # Any interaction (including a possible password) stops output capture.
+    $self->stop_capture if $self->{capture};
+    return;
+}
+
+sub stop_capture {
+    my ($self) = @_;
+    return unless delete $self->{capture};
+    $self->sync_output_hook;
+}
+
+sub forget_running {
+    my ($self) = @_;
+    $self->stop_capture;
+    delete @$self{qw(running tail)};
+}
+
+sub clear_history {
+    my ($self) = @_;
+    $self->{history} = [];
+    $self->forget_running;
+    delete $self->{staged};
+    # Keep terminal command IDs for SSH clients that are still running,
+    # but never restore their AI turns into the new conversation.
+    delete $_->{entry} for @{$self->{ssh_stack} || []};
+}
+
+sub ssh_target {
+    my ($line) = @_;
+    return unless $line =~ /^\s*(?:command\s+)?(?:\S*\/)?ssh\s+(.+)/s;
+    my @args = shellwords($1);
+    while (@args) {
+        my $arg = shift @args;
+        next if $arg eq '--';
+        if ($arg =~ /^-/) {
+            shift @args if $arg =~ /^-[BbcDEeFIiJLlmOopQRSWw]$/;
+            next;
+        }
+        return substr($arg, 0, 100) if $arg =~ /\A[a-zA-Z0-9_.\@:\[\]-]+\z/;
+        last;
+    }
+    return 'unknown';
+}
+
+sub command_started {
+    my ($self) = @_;
+    my $line = decode('UTF-8', delete($self->{command_bytes}) // '');
+    my $staged = delete $self->{staged};
+    my $entry = $self->{running};
+    if (!$entry && $staged && length($line) && $self->redact($line) eq $staged->{command}) {
+        $entry = $self->{running} = $staged;
+    }
+    my $actor = $entry ? 'ai' : 'human';
+    my $command = $line || ($entry ? $entry->{command} : '[unavailable]');
+    my $id = ++$self->{command_id};
+    $self->{active_command} = {id => $id, actor => $actor,
+        chat => $self->{chat}, chat_id => $self->{chat_id}};
+    $self->record('terminal.command', actor => $actor, command_id => $id,
+        command => $command, ($entry ? (turn => $entry->{turn}) : ()));
+    if (my $target = ssh_target($command)) {
+        $self->{ssh_target} = $target;
+        $self->reset_access('ssh started');
+        $self->record('terminal.ssh.attempt', target => $target, command_id => $id);
+        $self->update_title;
+    }
+    delete @$self{qw(shell clean)};
+    if ($entry && !$self->{ssh_target} && $self->{config}{behavior}{share_output}) {
+        $self->{capture} = 1;
+        $self->{tail} = '';
+        $self->sync_output_hook;
+    }
+}
+
+sub command_finished {
+    my ($self, $rc) = @_;
+    if (my $cmd = delete $self->{active_command}) {
+        $self->record('terminal.exit', command_id => $cmd->{id}, source => $cmd->{actor},
+            chat => $cmd->{chat}, chat_id => $cmd->{chat_id}, exit => $rc);
+    }
+    if (my $entry = $self->{running}) {
+        $entry->{exit} = $rc;
+        $entry->{status} = 'exit unknown' unless defined $rc;
+        my @lines = split /\n/, ($self->{tail} // '');
+        my $limit = $self->{config}{behavior}{log_analysis_lines};
+        @lines = @lines[-$limit .. -1] if @lines > $limit;
+        $entry->{output} = $self->redact(join "\n", @lines);
+        $self->record('ai.result', turn => $entry->{turn}, exit => $rc);
+    }
+    $self->forget_running;
+}
+
+sub prompt_ready {
+    my ($self, $rc, $new) = @_;
+    my $old = $self->{context};
+    my $attempt = delete $self->{ssh_target};
+    my $changed = !$old || grep { $new->{$_} ne $old->{$_} } qw(connection host user);
+    my $chat_changed = $self->{active_command} && $self->{active_command}{chat_id} != $self->{chat_id};
+    my $stack = $self->{ssh_stack} ||= [];
+    my $parent = @$stack && $stack->[-1]{context};
+    my $returning = $parent && !grep { $new->{$_} ne $parent->{$_} } qw(connection host user);
+    if ($changed && $old) {
+        $self->reset_access('shell changed');
+        delete $self->{staged};
+        if ($new->{connection} eq 'ssh' && !$returning) {
+            # The local ssh process is still running. Keep its eventual exit
+            # separate from the first remote prompt's status.
+            push @$stack, { context => $old, active => $self->{active_command}, entry => $self->{running} };
+            delete $self->{active_command};
+        } elsif ($old->{connection} eq 'ssh') {
+            # The parent prompt reports ssh's status. The departing shell
+            # never sent another prompt with its final command's status.
+            $self->command_finished(undef);
+            $self->record('terminal.ssh.leave', target => $new->{host});
+            if ($returning) {
+                my $frame = pop @$stack;
+                $self->{active_command} = $frame->{active};
+                $self->{running} = $frame->{entry};
+                $self->{context} = $new;
+                $self->command_finished($rc);
+            } else {
+                @$stack = ();
+            }
+        }
+        $self->forget_running;
+    } else {
+        $self->command_finished($rc);
+    }
+    $self->{context} = $self->{shell} = $new;
+    $self->{clean} = 1;
+    # terminal.exit carries the command's original chat. Subsequent output
+    # belongs to the current chat even if the shell itself did not change.
+    $self->record('terminal.context', os => $new->{os}, user => $new->{user})
+        if $changed || $chat_changed;
+    $self->record('terminal.ssh.enter', user => $new->{user}, origin => $old ? $old->{host} : undef)
+        if $changed && $new->{connection} eq 'ssh' && !$returning;
+    $self->record('terminal.ssh.end', target => $attempt, exit => $rc)
+        if $attempt && !$changed;
+    $self->update_title if $changed || $attempt;
+}
+
+# OSC metadata is untrusted. It may cancel pending actions, never initiate them.
+sub on_osc_seq_perl {
+    my ($self, $osc) = @_;
+    return unless $osc =~ s/^ai-assistant;//;
+    if ($osc =~ /\Acommand;((?:[0-9a-fA-F]{2}){1,256})\z/) {
+        # Only keep the pending line through the next preexec marker.
+        $self->{command_bytes} .= pack('H*', $1) if length($self->{command_bytes} // '') < 4 * 1024 * 1024;
+        return 1;
+    }
+    if ($osc eq 'busy') {
+        $self->command_started;
+    } else {
+        my @parts = split /;/, decode('UTF-8', $osc), -1;
+        return unless (@parts == 7 || @parts == 8) && $parts[0] eq 'ready'
+            && $parts[1] =~ /\A[0-9]{1,3}\z/ && $parts[1] <= 255
+            && !grep { /[\p{Cc}\p{Cf}]/ || !length } @parts;
+        my (undef, $rc, $os, $arch, $host, $user, $cwd, $scope) = @parts;
+        # 0.3 hooks did not declare SSH explicitly.
+        $scope //= $host eq (POSIX::uname())[1] ? 'local' : 'ssh';
+        return unless $scope =~ /\A(?:local|ssh)\z/;
+        delete $self->{command_bytes};
+        $self->prompt_ready(0 + $rc, {
+            os => $os, arch => $arch, host => $host, user => $user,
+            cwd => $cwd, shell => 'zsh', connection => $scope, scope => "$scope zsh prompt"
+        });
+    }
+    if (($self->{mode} // '') =~ /\A(?:thinking|review|authorize)\z/) {
+        $self->stop_request;
+        $self->message('[AI] Shell changed. Please ask again.');
+    }
+    return 1;
+}
+
+1;
